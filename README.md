@@ -1,4 +1,4 @@
-# anthony GRUPO 3 UPN
+# AUTOR: Anthony HERNANDEZ DE LA CRUZ GRUPO 3 UPN
 Main C MPLAB:
 #include <xc.h>
 #include <stdint.h>
