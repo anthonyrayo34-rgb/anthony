@@ -1,6 +1,270 @@
-# anthony
-invernadero pic18f47k42 para plantas
-import json
+# anthony GRUPO 3 UPN
+Main C MPLAB:
+#include <xc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Bits de configuración básicos para oscilador interno (HFINTOSC) y Watchdog apagado
+#pragma config FEXTOSC = OFF
+#pragma config RSTOSC = HFINTOSC_64MHZ
+#pragma config CLKOUTEN = OFF
+#pragma config PR1WAY = OFF
+#pragma config CSWEN = ON
+#pragma config FCMEN = ON
+#pragma config MCLRE = EXTMCLR
+#pragma config PWRTS = PWRT_OFF
+#pragma config MVECEN = OFF
+#pragma config IVT1WAY = OFF
+#pragma config LPBOREN = OFF
+#pragma config BOREN = SBORDIS
+#pragma config WDTE = OFF
+#pragma config LVP = ON
+
+// Frecuencia del reloj interno configurada en System_Init (16 MHz)
+#define _XTAL_FREQ 16000000UL
+
+// Definición de pines del hardware del invernadero
+#define DHT11_TRIS   TRISEbits.TRISE1
+#define DHT11_LAT    LATEbits.LATE1
+#define DHT11_PORT   PORTEbits.RE1
+
+#define FAN_TRIS     TRISCbits.TRISC0
+#define FAN_LAT      LATCbits.LATC0    // Hacia resistencia de base (1k) del TIP120
+
+typedef enum {
+    MODE_AUTO = 0,
+    MODE_FORCE_ON,
+    MODE_FORCE_OFF
+} FanMode_t;
+
+static FanMode_t fanMode = MODE_AUTO;
+static float tempThreshold = 30.0f;
+static uint16_t gasThreshold = 400;
+static uint8_t fanState = 0;
+
+// ------------------ Inicialización del Sistema ------------------
+void System_Init(void) {
+    // Configurar oscilador interno HFINTOSC a 16 MHz
+    OSCCON1 = 0x60;
+    OSCFRQ  = 0x05;         // 0x05 = 16 MHz en PIC18F47K42
+
+    // RA0 (AN0) como entrada analógica para sensor de gas MQ-135
+    TRISAbits.TRISA0 = 1;
+    ANSELAbits.ANSELA0 = 1;
+
+    // RE1 como pin digital para sensor DHT11
+    DHT11_TRIS = 1;
+    ANSELEbits.ANSELE1 = 0;
+
+    // RC0 como salida digital para controlar el TIP120 del ventilador 12V
+    FAN_TRIS = 0;
+    ANSELCbits.ANSELC0 = 0;
+    FAN_LAT = 0;
+    fanState = 0;
+
+    // Configuración ADC de 12 bits (0 a 4095)
+    ADCON0bits.FM = 1;      // Justificación a la derecha
+    ADCON0bits.CS = 1;      // Reloj interno ADCRC
+    ADREF = 0x00;           // VREF+ = VDD, VREF- = VSS
+    ADPCH = 0x00;           // Canal AN0 (RA0)
+    ADCON0bits.ON = 1;      // Encender módulo ADC
+
+    // Configuración UART1 a 9600 baudios (Fosc = 16 MHz, BRGS = 1 -> SPBRG = 416 -> 0x01A0)
+    // Nota: En la Curiosity Nano, el puente USB-Serial suele ir conectado a RF0 (TX) y RF1 (RX)
+    // o puedes usar RC6/RC7 si conectas un conversor USB-TTL externo.
+    TRISFbits.TRISF0 = 0;   // RF0 salida TX1 (CDC Curiosity Nano)
+    TRISFbits.TRISF1 = 1;   // RF1 entrada RX1 (CDC Curiosity Nano)
+    ANSELFbits.ANSELF0 = 0;
+    ANSELFbits.ANSELF1 = 0;
+
+    RF0PPS = 0x13;          // RF0 -> U1TX
+    U1RXPPS = 0x29;         // RF1 -> U1RX (Puerto F = 0b101, pin 1 = 0b001 -> 0x29)
+
+    U1BRGH = 0x01;
+    U1BRGL = 0xA0;          // 416 decimal -> 9600 bps exactos con Fosc=16MHz y BRGS=1
+    U1CON0 = 0xB0;          // BRGS=1, TXEN=1, RXEN=1, modo asíncrono 8 bits
+    U1CON1 = 0x80;          // ON=1 (Habilitar UART1)
+}
+
+// ------------------ Lectura MQ-135 (ADC en RA0) ------------------
+uint16_t Read_MQ135_Raw(void) {
+    ADPCH = 0x00;           // Seleccionar canal AN0 (RA0)
+    __delay_us(20);
+    ADCON0bits.GO = 1;
+    while (ADCON0bits.GO);
+    return ((uint16_t)ADRESH << 8) | ADRESL;
+}
+
+uint16_t MQ135_To_PPM(uint16_t adcVal) {
+    return (uint16_t)((adcVal * 1000UL) / 4095UL);
+}
+
+// ------------------ Lectura DHT11 (Digital en RE1) ------------------
+uint8_t DHT11_ReadByte(void) {
+    uint8_t i, byteVal = 0;
+    for (i = 0; i < 8; i++) {
+        uint16_t timeout = 0;
+        while (!DHT11_PORT) {
+            __delay_us(1);
+            if (++timeout > 250) return 0;
+        }
+        __delay_us(35);
+        if (DHT11_PORT) {
+            byteVal |= (1 << (7 - i));
+            timeout = 0;
+            while (DHT11_PORT) {
+                __delay_us(1);
+                if (++timeout > 250) break;
+            }
+        }
+    }
+    return byteVal;
+}
+
+uint8_t DHT11_Read(float *tempC, uint8_t *humRH) {
+    uint8_t rh_int, rh_dec, t_int, t_dec, checksum;
+    uint16_t timeout = 0;
+
+    // Pulso de inicio >= 18 ms en bajo
+    DHT11_TRIS = 0;
+    DHT11_LAT = 0;
+    __delay_ms(20);
+    DHT11_LAT = 1;
+    __delay_us(30);
+    DHT11_TRIS = 1;
+
+    while (DHT11_PORT) {
+        __delay_us(1);
+        if (++timeout > 250) return 0;
+    }
+    timeout = 0;
+    while (!DHT11_PORT) {
+        __delay_us(1);
+        if (++timeout > 250) return 0;
+    }
+    timeout = 0;
+    while (DHT11_PORT) {
+        __delay_us(1);
+        if (++timeout > 250) return 0;
+    }
+
+    rh_int   = DHT11_ReadByte();
+    rh_dec   = DHT11_ReadByte();
+    t_int    = DHT11_ReadByte();
+    t_dec    = DHT11_ReadByte();
+    checksum = DHT11_ReadByte();
+
+    if ((uint8_t)(rh_int + rh_dec + t_int + t_dec) != checksum) {
+        return 0;
+    }
+
+    *humRH = rh_int;
+    *tempC = (float)t_int + ((float)t_dec * 0.1f);
+    return 1;
+}
+
+// ------------------ Control del Ventilador 12V (RC0 -> TIP120) ------------------
+void Update_Fan_Control(float tempC, uint16_t gasPPM) {
+    uint8_t shouldRun = 0;
+
+    if (fanMode == MODE_FORCE_ON) {
+        shouldRun = 1;
+    } else if (fanMode == MODE_FORCE_OFF) {
+        shouldRun = 0;
+    } else {
+        if ((tempC >= tempThreshold) || (gasPPM >= gasThreshold)) {
+            shouldRun = 1;
+        } else {
+            shouldRun = 0;
+        }
+    }
+
+    FAN_LAT = shouldRun ? 1 : 0;
+    fanState = shouldRun ? 1 : 0;
+}
+
+// ------------------ Comunicación Serial UART1 ------------------
+void UART1_WriteChar(char c) {
+    while (!U1PIRbits.TX1IF);
+    U1TXB = c;
+}
+
+void UART1_WriteString(const char *str) {
+    while (*str) {
+        UART1_WriteChar(*str++);
+    }
+}
+
+void Process_Serial_Command(char *cmd) {
+    if (strcmp(cmd, "FAN:1") == 0) {
+        fanMode = MODE_FORCE_ON;
+    } else if (strcmp(cmd, "FAN:0") == 0) {
+        fanMode = MODE_FORCE_OFF;
+    } else if (strcmp(cmd, "MODE:AUTO") == 0) {
+        fanMode = MODE_AUTO;
+    } else if (strncmp(cmd, "TH:", 3) == 0) {
+        float newT = 0.0f;
+        uint16_t newG = 0;
+        if (sscanf(cmd + 3, "%f,%hu", &newT, &newG) == 2) {
+            tempThreshold = newT;
+            gasThreshold = newG;
+        }
+    }
+}
+
+void Poll_UART_Commands(void) {
+    static char rxBuf[32];
+    static uint8_t idx = 0;
+
+    while (U1PIRbits.RX1IF) {
+        char c = U1RXB;
+        if (c == '\n' || c == '\r') {
+            if (idx > 0) {
+                rxBuf[idx] = '\0';
+                Process_Serial_Command(rxBuf);
+                idx = 0;
+            }
+        } else if (idx < sizeof(rxBuf) - 1) {
+            rxBuf[idx++] = c;
+        }
+    }
+}
+
+void main(void) {
+    System_Init();
+
+    float temperatura = 25.0f;
+    uint8_t humedad = 60;
+    uint16_t gasPPM = 200;
+    char txBuffer[64];
+
+    while (1) {
+        Poll_UART_Commands();
+
+        // Leer sensores
+        DHT11_Read(&temperatura, &humedad);
+        uint16_t adcRaw = Read_MQ135_Raw();
+        gasPPM = MQ135_To_PPM(adcRaw);
+
+        // Actualizar estado del ventilador de 12V en RC0
+        Update_Fan_Control(temperatura, gasPPM);
+
+        // Enviar trama exacta que lee tu página web invernadero_web.py
+        snprintf(txBuffer, sizeof(txBuffer), "T:%.1f,H:%u,G:%u,F:%u\r\n",
+                 temperatura, humedad, gasPPM, fanState);
+        UART1_WriteString(txBuffer);
+
+        // Esperar ~1.5 s atendiendo comandos entrantes desde la web
+        for (uint8_t i = 0; i < 15; i++) {
+            Poll_UART_Commands();
+            __delay_ms(100);
+        }
+    }
+}
+VISUAL STUDIO:
+json
 import random
 import threading
 import time
